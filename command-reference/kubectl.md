@@ -239,7 +239,127 @@ envFrom:
 - Mounted ConfigMap and Secret files can update eventually, but applications must reload those files. A volume mount using `subPath` does not receive automatic updates.
 - Base64 is encoding, not encryption. Secure Secrets using appropriate encryption-at-rest configuration and RBAC permissions.
 
-## 9. Useful Flags
+## 9. Resource Management
+
+### Node resource inspection
+
+| Command | Purpose |
+|---|---|
+| `kubectl describe node <node-name>` | Inspect Node capacity, allocatable resources and allocated requests/limits |
+| `kubectl get nodes -o wide` | Inspect Node information |
+| `kubectl describe node <node-name> \| grep -A 8 'Allocated resources'` | Quickly inspect allocated resource requests and limits (Linux shell) |
+
+### Pod resource inspection
+
+| Command | Purpose |
+|---|---|
+| `kubectl describe pod <pod-name>` | Inspect a Pod's resource requests, limits, status and events |
+| `kubectl get pod <pod-name> -o yaml` | Inspect the Pod's complete resource specification |
+| `kubectl get pod <pod-name> -o jsonpath='{.status.qosClass}{"\n"}'` | Display the Pod's QoS class |
+| `kubectl get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass,STATUS:.status.phase` | Display Pod names, QoS classes and phases |
+| `kubectl get events --sort-by='.lastTimestamp'` | Inspect recent cluster events, including scheduling failures |
+| `kubectl top pod <pod-name>` | Display Pod CPU and memory usage when Metrics Server is available |
+| `kubectl top pods` | Display CPU and memory usage for Pods when Metrics Server is available |
+| `kubectl top node` | Display Node CPU and memory usage when Metrics Server is available |
+
+### Resource requests and limits
+
+Example manifest configuration:
+
+```yaml
+resources:
+  requests:
+    cpu: "250m"
+    memory: "128Mi"
+  limits:
+    cpu: "500m"
+    memory: "512Mi"
+```
+
+| Resource | Request | Limit |
+|---|---|---|
+| CPU | Used by scheduler for placement and influences relative CPU weight | Caps CPU time; excess demand results in throttling |
+| Memory | Used by scheduler for placement and contributes to eviction decisions | Enforced memory ceiling; exceeding it can result in OOM kill |
+
+**Resource units:**
+
+- `1000m` CPU = 1 CPU.
+- `500m` CPU = 0.5 CPU.
+- `250m` CPU = 0.25 CPU.
+- `Mi` = mebibytes (1024 KiB).
+- `Gi` = gibibytes (1024 MiB).
+
+### QoS inspection
+
+| QoS class | Configuration |
+|---|---|
+| `Guaranteed` | Every container has CPU and memory requests and limits, with request equal to limit for each resource |
+| `Burstable` | At least one container has a CPU or memory request/limit, but the Pod does not qualify as Guaranteed |
+| `BestEffort` | No container specifies CPU or memory requests or limits |
+
+Inspect all Pod QoS classes:
+
+```bash
+kubectl get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass,STATUS:.status.phase
+```
+
+Inspect one Pod:
+
+```bash
+kubectl get pod <pod-name> -o jsonpath='{.status.qosClass}{"\n"}'
+```
+
+### Resource-related troubleshooting
+
+| Command | Purpose |
+|---|---|
+| `kubectl describe pod <pod-name>` | Inspect resource-related scheduling and container events |
+| `kubectl get pod <pod-name> -o wide` | Check whether a Pod has been assigned to a Node |
+| `kubectl get events --sort-by='.lastTimestamp'` | Find `FailedScheduling`, `Insufficient memory`, `Insufficient cpu` and other events |
+| `kubectl logs <pod-name> --previous` | Inspect logs from a previous container instance |
+| `kubectl get pod <pod-name> -o yaml` | Inspect container termination state and exit information |
+
+**Common resource-related states and reasons:**
+
+- `Pending`: Pod has not completed scheduling or startup.
+- `FailedScheduling`: Scheduler could not find a suitable Node.
+- `Insufficient memory`: Node cannot satisfy the Pod's memory request.
+- `Insufficient cpu`: Node cannot satisfy the Pod's CPU request.
+- `OOMKilled`: Container was terminated because of memory exhaustion.
+- `CrashLoopBackOff`: Container repeatedly fails and Kubernetes is delaying restart attempts.
+
+### Linux cgroup inspection (kind-specific)
+
+These commands inspect CPU controls inside the kind Node container. They assume the container name is `learning-cluster-control-plane`.
+
+| Command | Purpose |
+|---|---|
+| `docker exec learning-cluster-control-plane cat /sys/fs/cgroup/cpu.max` | Inspect the Node-level CPU quota configuration |
+| `docker exec learning-cluster-control-plane cat /sys/fs/cgroup/cpu.weight` | Inspect the Node-level CPU weight |
+| `kubectl exec <pod-name> -- cat /sys/fs/cgroup/cpu.max` | Inspect a container's CPU quota |
+| `kubectl exec <pod-name> -- cat /sys/fs/cgroup/cpu.weight` | Inspect a container's CPU weight |
+
+**cgroup v2 concepts:**
+
+- `cpu.max`: CPU quota and scheduling period.
+- `cpu.weight`: Relative CPU allocation weight during contention.
+- `cpu.max` format: `QUOTA PERIOD`.
+- Example: `50000 100000` means 50,000 microseconds of CPU time per 100,000-microsecond period, equivalent to 0.5 CPU.
+
+**Important resource concepts:**
+
+- Requests are used by the scheduler to evaluate whether a Node can accommodate a Pod.
+- Requests do not mean that CPU or memory is continuously consumed or exclusively reserved.
+- A container can use more than its request if resources are available, subject to its limit.
+- CPU limit enforcement results in throttling, not normally container termination.
+- Memory limit enforcement can result in an OOM kill.
+- A Pod can remain Pending when no Node can satisfy its resource requests.
+- QoS class is based on resource requests and limits, not actual resource consumption.
+- During Node memory pressure, Kubernetes considers Pod Priority, whether usage exceeds requests and other factors when deciding which Pods to evict.
+- QoS class influences eviction behavior but does not alone determine eviction order.
+- `kubectl top` requires a working Metrics Server. An unavailable Metrics API does not mean the Pod is unhealthy.
+
+## 10. Useful Flags
 
 | Flag | Purpose |
 |---|---|
@@ -247,6 +367,7 @@ envFrom:
 | `-A` | Select all namespaces |
 | `-o wide` | Display additional columns |
 | `-o yaml` | Output resource in YAML |
+| `-o jsonpath='<expression>'` | Extract specific fields from resource output |
 | `-f <file>` | Specify a manifest file |
 | `-w` | Watch for resource changes |
 | `--all-namespaces` | Alternative to `-A` |
@@ -266,5 +387,7 @@ envFrom:
 8. Base64-encoded Secret values are easily reversible. Do not treat Base64 as encryption.
 9. Avoid committing real Secret values or credentials to Git. Restrict Secret access using RBAC and configure encryption at rest.
 10. Updating a ConfigMap or Secret does not automatically update environment variables in already-running containers.
+11. `kubectl top` requires Metrics Server to be installed and working in the cluster.
+12. cgroup paths and CPU controls depend on the container runtime and cgroup version. The cgroup commands in Section 9 were verified against the local kind environment.
 
 **Command reference principle:** Keep reusable commands here. Keep explanations, architecture diagrams, experiments and troubleshooting findings in their respective learning notes.
