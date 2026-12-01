@@ -359,7 +359,306 @@ These commands inspect CPU controls inside the kind Node container. They assume 
 - QoS class influences eviction behavior but does not alone determine eviction order.
 - `kubectl top` requires a working Metrics Server. An unavailable Metrics API does not mean the Pod is unhealthy.
 
-## 10. Useful Flags
+## 10. Metrics Server and Horizontal Pod Autoscaling (HPA)
+
+### Metrics Server
+
+Metrics Server collects resource usage metrics from Kubelets and exposes them through the Kubernetes Metrics API.
+
+It provides the CPU and memory metrics used by commands such as `kubectl top` and by resource-based HPA calculations.
+
+#### Install Metrics Server
+
+Official installation manifest:
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+```
+
+#### Inspect Metrics Server
+
+| Command | Purpose |
+|---|---|
+| `kubectl get deployment metrics-server -n kube-system` | Check Metrics Server Deployment |
+| `kubectl get pods -n kube-system -l k8s-app=metrics-server` | List Metrics Server Pods |
+| `kubectl describe deployment metrics-server -n kube-system` | Inspect Deployment configuration and events |
+| `kubectl logs deployment/metrics-server -n kube-system` | Inspect Metrics Server logs |
+| `kubectl get apiservices v1beta1.metrics.k8s.io` | Check whether the Metrics API is available |
+| `kubectl get apiservices v1beta1.metrics.k8s.io -o yaml` | Inspect Metrics API registration and conditions |
+
+#### Verify resource metrics
+
+| Command | Purpose |
+|---|---|
+| `kubectl top nodes` | Display CPU and memory usage for Nodes |
+| `kubectl top pods` | Display CPU and memory usage for Pods in the current namespace |
+| `kubectl top pods -A` | Display CPU and memory usage for Pods across namespaces |
+| `kubectl top pods -n <namespace>` | Display resource usage in a specific namespace |
+| `kubectl top pod <pod-name> --containers` | Display resource usage for individual containers inside a Pod |
+
+**Metrics terminology:**
+
+- `m` means millicores. `1000m` = 1 CPU core.
+- `Mi` means mebibytes.
+- CPU and memory values represent recent usage measurements, not historical monitoring data.
+- Metrics Server typically collects metrics at a 15-second resolution by default.
+- `0m` can be a rounded display value and does not necessarily mean absolutely zero CPU consumption.
+
+#### Local kind TLS troubleshooting
+
+In the local kind learning cluster, Metrics Server initially failed to verify the Kubelet certificate because the certificate did not contain the Node IP as an IP SAN.
+
+For this local learning environment only, the following patch was used:
+
+```bash
+kubectl patch deployment metrics-server -n kube-system \
+  --type='json' \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+Verify the rollout:
+
+```bash
+kubectl rollout status deployment/metrics-server -n kube-system
+```
+
+Verify API availability:
+
+```bash
+kubectl get apiservices v1beta1.metrics.k8s.io
+```
+
+**Security warning:** `--kubelet-insecure-tls` disables Kubelet certificate verification. It was used only to work around the certificate issue in this local kind environment. Do not use it as a production TLS configuration. Production clusters should use properly configured and trusted Kubelet certificates.
+
+### Horizontal Pod Autoscaler (HPA)
+
+HPA automatically adjusts the number of Pod replicas managed by a scalable workload, such as a Deployment, based on observed metrics.
+
+#### Create an HPA
+
+```bash
+kubectl autoscale deployment <deployment-name> \
+  --cpu-percent=50 \
+  --min=2 \
+  --max=10
+```
+
+Example:
+
+```bash
+kubectl autoscale deployment nginx-deployment \
+  --cpu-percent=50 \
+  --min=2 \
+  --max=10
+```
+
+This creates an HPA targeting the Deployment with:
+
+- Minimum replicas: 2
+- Maximum replicas: 10
+- Target average CPU utilization: 50%
+
+#### Inspect HPA
+
+| Command | Purpose |
+|---|---|
+| `kubectl get hpa` | List HPAs in the current namespace |
+| `kubectl get hpa -A` | List HPAs across namespaces |
+| `kubectl get hpa <hpa-name>` | Inspect a specific HPA |
+| `kubectl get hpa <hpa-name> -w` | Watch HPA metrics and replica count changes |
+| `kubectl describe hpa <hpa-name>` | Inspect HPA metrics, scaling conditions and events |
+| `kubectl get hpa <hpa-name> -o yaml` | Display the complete HPA configuration |
+| `kubectl edit hpa <hpa-name>` | Edit an existing HPA |
+
+#### Configure CPU requests before enabling CPU-based HPA
+
+CPU utilization is calculated relative to CPU requests. Containers need CPU requests for the HPA to calculate utilization percentages.
+
+Example: Set resources on a Deployment:
+
+```bash
+kubectl set resources deployment <deployment-name> \
+  --requests=cpu=100m,memory=128Mi \
+  --limits=cpu=500m,memory=256Mi
+```
+
+Example used with the learning Deployment:
+
+```bash
+kubectl set resources deployment nginx-deployment \
+  --requests=cpu=100m,memory=128Mi \
+  --limits=cpu=500m,memory=256Mi
+```
+
+Verify the resource configuration:
+
+```bash
+kubectl describe deployment <deployment-name>
+```
+
+#### HPA CPU utilization calculation
+
+Example:
+
+- CPU request: `200m`
+- Target utilization: `50%`
+- Target CPU usage: `100m`
+
+If actual CPU usage is `150m`:
+
+\[
+\text{CPU Utilization} = \frac{150m}{200m} \times 100 = 75\%
+\]
+
+Since 75% is greater than the 50% target, HPA considers scaling up.
+
+A simplified desired replica calculation:
+
+\[
+\text{Desired Replicas} =
+\left\lceil
+\text{Current Replicas}
+\times
+\frac{\text{Current Utilization}}{\text{Target Utilization}}
+\right\rceil
+\]
+
+The actual HPA decision can also be affected by missing metrics, tolerance, stabilization windows, scaling policies and configured replica limits.
+
+#### Monitor HPA scaling
+
+| Command | Purpose |
+|---|---|
+| `kubectl get hpa <hpa-name> -w` | Watch CPU utilization and replica changes |
+| `kubectl get deployment <deployment-name> -w` | Watch Deployment replica rollout |
+| `kubectl get pods -l app=nginx -w` | Watch matching application Pods |
+| `kubectl top pods` | Inspect current Pod CPU and memory usage |
+
+Example CPU load generation inside an Nginx Pod:
+
+```bash
+kubectl exec <pod-name> -- \
+  sh -c 'while true; do :; done >/dev/null 2>&1 &'
+```
+
+Stop the load by restarting the Deployment:
+
+```bash
+kubectl rollout restart deployment/<deployment-name>
+```
+
+The old containers terminate and their background processes stop.
+
+Remove a temporary load-generator Pod:
+
+```bash
+kubectl delete pod load-generator --ignore-not-found
+```
+
+#### Configure custom HPA scaling behavior
+
+HPA supports custom scale-up and scale-down behavior through the `behavior` field.
+
+Example used in the learning cluster:
+
+```bash
+kubectl patch hpa nginx-deployment --type merge -p '
+spec:
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+      selectPolicy: Max
+'
+```
+
+**Behavior configuration:**
+
+| Setting | Purpose |
+|---|---|
+| `scaleUp.stabilizationWindowSeconds` | Controls how long recent scaling recommendations are considered before scaling up |
+| `scaleDown.stabilizationWindowSeconds` | Controls how long recent recommendations are considered before scaling down |
+| `type: Percent` | Defines a scaling policy as a percentage of current replicas |
+| `type: Pods` | Defines a scaling policy using a fixed number of Pods |
+| `value` | Maximum scaling change allowed by the policy |
+| `periodSeconds` | Time period used to evaluate the scaling policy |
+| `selectPolicy: Max` | Selects the policy that permits the largest scaling change |
+
+Example behavior configured above:
+
+- Scale-up has no stabilization window and uses a 100% change policy per 30-second period.
+- Scale-down uses a 300-second stabilization window.
+- Scale-down is limited to a maximum change of 2 Pods per 60-second period.
+
+Inspect the configured behavior:
+
+```bash
+kubectl get hpa nginx-deployment -o yaml
+```
+
+**Important:** Stabilization windows and scaling policies are different controls. A stabilization window considers recent recommendations, while a scaling policy limits how quickly replica counts can change.
+
+#### Delete an HPA
+
+```bash
+kubectl delete hpa <hpa-name>
+```
+
+Deleting the HPA stops its autoscaling control. It does not delete the Deployment or its Pods.
+
+### HPA troubleshooting
+
+| Symptom | What to inspect |
+|---|---|
+| `Metrics API not available` | Check whether Metrics Server is installed and healthy |
+| CPU target shows `<unknown>` | Check Metrics Server, Pod readiness and whether fresh metrics are available |
+| HPA cannot calculate CPU utilization | Verify CPU requests are configured on relevant containers |
+| HPA does not scale up | Inspect current utilization, HPA conditions, minimum/maximum replicas and events |
+| HPA does not immediately scale down | Check the scale-down stabilization window and scaling policies |
+| Desired replicas exceed maximum | HPA is constrained by `maxReplicas` |
+| New Pods remain Pending | Inspect Node capacity, resource requests and scheduling events |
+
+Useful troubleshooting commands:
+
+```bash
+kubectl describe hpa <hpa-name>
+
+kubectl get apiservices v1beta1.metrics.k8s.io
+
+kubectl logs deployment/metrics-server -n kube-system
+
+kubectl top pods
+
+kubectl describe deployment <deployment-name>
+
+kubectl get events --sort-by='.lastTimestamp'
+```
+
+**Important HPA concepts:**
+
+- HPA is a Kubernetes controller that periodically evaluates metrics and adjusts the desired replica count.
+- CPU utilization percentage is calculated relative to CPU requests, not CPU limits.
+- A container can use more CPU than its request, subject to its CPU limit and available Node capacity.
+- CPU utilization can exceed 100%.
+- HPA does not automatically understand application traffic. CPU-based HPA scales based on CPU metrics, not directly on requests per second.
+- Metrics Server provides resource metrics, not long-term historical monitoring. Prometheus is commonly used for monitoring and custom metrics.
+- Custom metrics can be exposed to HPA using components such as Prometheus Adapter.
+- KEDA supports event-driven and external-metric-based scaling and can work with HPA.
+- HPA scales Pods, not Nodes. Cluster Autoscaler or another node-provisioning mechanism is needed when additional Node capacity is required.
+- More replicas also increase downstream resource consumption, such as database connections. Scaling the application does not automatically scale its database.
+- HPA may take time to react because metrics collection, controller reconciliation, scheduling, image pulling and container startup all take time.
+
+## 11. Useful Flags
 
 | Flag | Purpose |
 |---|---|
@@ -389,5 +688,8 @@ These commands inspect CPU controls inside the kind Node container. They assume 
 10. Updating a ConfigMap or Secret does not automatically update environment variables in already-running containers.
 11. `kubectl top` requires Metrics Server to be installed and working in the cluster.
 12. cgroup paths and CPU controls depend on the container runtime and cgroup version. The cgroup commands in Section 9 were verified against the local kind environment.
+13. The `--kubelet-insecure-tls` Metrics Server argument was used only for local kind learning. Do not use it as a production TLS configuration.
+14. CPU-based HPA requires CPU requests on the relevant containers to calculate utilization percentages.
+15. HPA scaling behavior is affected by stabilization windows, scaling policies, metrics availability and minimum/maximum replica limits.
 
 **Command reference principle:** Keep reusable commands here. Keep explanations, architecture diagrams, experiments and troubleshooting findings in their respective learning notes.
